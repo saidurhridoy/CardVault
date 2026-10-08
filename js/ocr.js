@@ -22,21 +22,23 @@ import { preprocessForOcr, cloneImage, unsharpMask, otsuBinarize } from './ocr-p
 
 let _worker = null;
 let _workerLangs = null;
+let _onProgress = null;
 
 async function getWorker(langs, onProgress) {
   const T = window.Tesseract;
+  _onProgress = onProgress;
   if (_worker && _workerLangs === langs) return _worker;
   if (_worker) { try { await _worker.terminate(); } catch (e) { /* ignore */ } _worker = null; _workerLangs = null; }
   try {
     _worker = await T.createWorker(langs, 1, {
-      logger: (m) => { if (onProgress) onProgress(m); }
+      logger: (m) => { if (_onProgress) _onProgress(m); }
     });
     _workerLangs = langs;
   } catch (e) {
     if (langs !== 'eng') {
       // extra language data unavailable (offline / CDN hiccup) — degrade to eng
       _worker = await T.createWorker('eng', 1, {
-        logger: (m) => { if (onProgress) onProgress(m); }
+        logger: (m) => { if (_onProgress) _onProgress(m); }
       });
       _workerLangs = 'eng';
     } else {
@@ -51,8 +53,39 @@ async function recognizeWithPsm(worker, image, psm) {
     tessedit_pageseg_mode: String(psm),
     preserve_interword_spaces: '1'
   });
-  const res = await worker.recognize(image);
-  return (res && res.data && res.data.text) || '';
+  const res = await worker.recognize(image, {}, { text: true, hocr: true, blocks: true });
+  return (res && res.data) || { text: '' };
+}
+
+const CONTACT_KEYS = ['name', 'designation', 'company', 'phone', 'email', 'website', 'address'];
+export function countContactFields(fields) {
+  return CONTACT_KEYS.filter(key => String(fields?.[key] || '').trim()).length;
+}
+
+// A bilingual model can turn Latin letters/logo noise into Bengali. Field
+// count alone is not evidence: require multiple confident Bengali words.
+export function hasReliableBengali(results) {
+  const words = [];
+  for (const data of results) {
+    if (Array.isArray(data.words)) words.push(...data.words);
+    else if (Array.isArray(data.blocks)) {
+      for (const block of data.blocks)
+        for (const paragraph of block.paragraphs || [])
+          for (const line of paragraph.lines || []) words.push(...(line.words || []));
+    } else if (data.hocr && typeof DOMParser !== 'undefined') {
+      const doc = new DOMParser().parseFromString(data.hocr, 'text/html');
+      for (const word of doc.querySelectorAll('.ocrx_word')) {
+        const confidence = (word.getAttribute('title') || '').match(/x_wconf\s+(\d+)/);
+        words.push({ text: word.textContent, confidence: confidence ? +confidence[1] : 0 });
+      }
+    }
+  }
+  const reliable = new Set(words.filter(word => Number(word.confidence) >= 75 &&
+    !/[A-Za-z]/.test(word.text) &&
+    (String(word.text).match(/[\u0985-\u09B9\u09CE\u09DC-\u09DF]/g) || []).length >= 2
+  ).map(word => word.text.trim()));
+  const letters = [...reliable].join('').match(/[\u0985-\u09B9\u09CE\u09DC-\u09DF]/g) || [];
+  return reliable.size >= 2 && letters.length >= 6;
 }
 
 /** Load a data URL / <img> / <canvas> into a canvas of a sane size. */
@@ -98,7 +131,7 @@ export async function recognizeCard(image, onProgress, opts) {
   if (typeof window === 'undefined' || !window.Tesseract) {
     throw new Error('OCR engine not loaded — you may be offline. Enter the details manually.');
   }
-  const langs = (opts && opts.langs) || 'eng';
+  const langs = (opts && opts.langs) || 'auto';
   const canvas = await toCanvas(image);
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   const src = ctx.getImageData(0, 0, canvas.width, canvas.height);
@@ -127,23 +160,50 @@ export async function recognizeCard(image, onProgress, opts) {
     return cv;
   };
 
-  try {
-    const worker = await getWorker(langs, onProgress);
-    const PSM = (window.Tesseract && window.Tesseract.PSM) || {};
-    // Pass 1 — sparse text on the sharpened image: best for isolated labels, emails, numbers
-    const sparseText = await recognizeWithPsm(worker, imgToCanvas(sparseImg), PSM.SPARSE_TEXT || '11');
-    // Pass 2 — single block on the binarized image: best for reading order (multi-line addresses)
-    const blockText = await recognizeWithPsm(worker, imgToCanvas(blockImg), PSM.SINGLE_BLOCK || '6');
-    const fields = parseCardTextDual(sparseText, blockText);
-    return { text: (sparseText + '\n' + blockText).trim(), fields };
-  } catch (e) {
-    // fall back to the one-shot API (still on the preprocessed image)
-    const res = await window.Tesseract.recognize(imgToCanvas(base), langs, {
-      logger: (m) => { if (onProgress) onProgress(m); }
-    });
-    const text = (res && res.data && res.data.text) || '';
-    return { text, fields: parseCardText(text) };
+  const runPasses = async (language) => {
+    let results;
+    try {
+      const worker = await getWorker(language, onProgress);
+      const PSM = window.Tesseract.PSM || {};
+      const sparse = await recognizeWithPsm(worker, imgToCanvas(sparseImg), PSM.SPARSE_TEXT || '11');
+      const block = await recognizeWithPsm(worker, imgToCanvas(blockImg), PSM.SINGLE_BLOCK || '6');
+      results = [sparse, block];
+    } catch (error) {
+      // Dispose a failed worker so the next scan cannot reuse its bad state.
+      if (_worker) { try { await _worker.terminate(); } catch {} }
+      _worker = null; _workerLangs = null;
+      const res = await window.Tesseract.recognize(imgToCanvas(base), language, {
+        logger: m => { if (onProgress) onProgress(m); }
+      });
+      results = [res?.data || { text: '' }];
+    }
+    const texts = results.map(data => data.text || '');
+    return {
+      text: texts.join('\n').trim(),
+      fields: texts.length === 2 ? parseCardTextDual(...texts) : parseCardText(texts[0]),
+      results,
+    };
+  };
+
+  // Auto always starts with English; neither the previous card nor UI language
+  // determines this card's script. Explicit English never loads Bengali.
+  if (langs !== 'auto') return runPasses(langs === 'ben' ? 'eng+ben' : langs);
+  const english = await runPasses('eng');
+  const count = countContactFields(english.fields);
+  const lowConfidence = english.results.some(data =>
+    Number.isFinite(data.confidence) && data.confidence < 65);
+  if (!english.fields.name || count < 3 || lowConfidence) {
+    try {
+      if (onProgress) onProgress({ status: 'Checking for Bengali text…', progress: 0 });
+      const bilingual = await runPasses('eng+ben');
+      if (hasReliableBengali(bilingual.results) &&
+          countContactFields(bilingual.fields) >= count) return bilingual;
+    } catch (error) {
+      // Optional Bengali data may be unavailable offline. Keep the English
+      // result (possibly empty) and let the editor accurately report that.
+    }
   }
+  return english;
 }
 
 /** Backwards-compatible one-shot helper: returns raw recognized text only. */
@@ -431,7 +491,8 @@ export function parseCardText(rawText) {
   });
 
   // Pass 3: name / designation / company from the remaining lines
-  const restIdx = lines.map((_, i) => i).filter((i) => !used.has(i));
+  const restIdx = lines.map((_, i) => i).filter((i) =>
+    !used.has(i) && !EMAIL_RE.test(lines[i]) && !URL_RE.test(lines[i]));
   let nameIdx = -1, bestScore = 0;
   restIdx.forEach((i) => {
     const s = nameScore(lines[i]);

@@ -7,7 +7,7 @@
 
 import { IS_CONFIGURED, APP_NAME, APP_VERSION, OAUTH_PROVIDERS, OCR_LANGS } from './config.js';
 import * as db from './db.js';
-import { recognizeCard, parseCardText, mergeCardParses } from './ocr.js';
+import { recognizeCard, parseCardText, mergeCardParses, countContactFields } from './ocr.js';
 import { buildVCard, buildVCardCollection, vcardFileName } from './vcard.js';
 import { computeTeamAnalytics } from './analytics.js';
 import {
@@ -1278,7 +1278,16 @@ function openReview(dataUrl) {
           <div class="ocr-box">
             <div class="ocr-status" id="ocrStatus">${SPINNER_DARK} <span>Preparing OCR…</span></div>
             <div class="progress"><div class="progress-bar" id="ocrBar"></div></div>
-            <p class="form-hint" style="margin:8px 0 0">First scan downloads the OCR engine (~5&nbsp;MB, English + Bengali), then it works offline.</p>
+            <p class="form-hint" style="margin:8px 0 0">First use downloads the OCR engine and selected language data. Later scans can work offline once these are cached.</p>
+            <div style="display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap">
+              <label for="ocrLanguage">Card language</label>
+              <select id="ocrLanguage" class="input" style="width:auto">
+                <option value="auto" ${OCR_LANGS === 'auto' ? 'selected' : ''}>Auto</option>
+                <option value="eng" ${OCR_LANGS === 'eng' ? 'selected' : ''}>English only</option>
+                <option value="eng+ben" ${['ben','eng+ben'].includes(OCR_LANGS) ? 'selected' : ''}>বাংলা + English</option>
+              </select>
+              <button type="button" class="btn btn-outline btn-sm" id="retryOcr">Rescan front</button>
+            </div>
             <div id="backSideBox" style="margin-top:12px"></div>
           </div>
         </figure>` : `
@@ -1300,11 +1309,28 @@ function openReview(dataUrl) {
   saveBtn.innerHTML = `${SVG.check} Save card`;
   backdrop.querySelector('.sheet-head').insertBefore(saveBtn, backdrop.querySelector('[data-action="close-modal"]'));
 
+  const autoFilled = new Map();
   const fillForm = (fields) => {
-    Object.entries(fields).forEach(([k, v]) => {
+    Object.entries(fields || {}).forEach(([k, v]) => {
       const input = form.querySelector(`[name="${k}"]`);
-      if (input && !input.value && v) input.value = v; // don't clobber user edits
+      if (input && !input.value && v) {
+        input.value = v; // never overwrite user edits
+        autoFilled.set(k, input.value);
+      }
     });
+  };
+  const scanLanguage = () => backdrop.querySelector('#ocrLanguage')?.value || OCR_LANGS;
+  const reportExtraction = (fields, back = false) => {
+    const status = backdrop.querySelector('#ocrStatus');
+    if (!status) return;
+    const count = countContactFields(fields);
+    const complete = !!fields?.name && count >= 3;
+    status.classList.toggle('ocr-done', complete);
+    const message = count === 0
+      ? 'No contact details found — try English only, a clearer photo, or enter details manually.'
+      : complete ? (back ? 'Back side scanned — verify the merged details.' : 'Details extracted — please verify & edit if needed.')
+      : `Only ${count} fields found — check them and enter missing details.`;
+    status.innerHTML = `${complete ? SVG.check : SVG.alert} <span>${esc(message)}</span>`;
   };
 
   /* ---- back side (logo / extra details) ---- */
@@ -1347,15 +1373,12 @@ function openReview(dataUrl) {
         const msg = OCR_STATUS_MSG[m.status] || m.status;
         show(`${SPINNER_DARK} <span>Back side: ${esc(msg)}</span>`);
         if (typeof m.progress === 'number' && bar) bar.style.width = Math.round(m.progress * 100) + '%';
-      }, { langs: OCR_LANGS });
+      }, { langs: scanLanguage() });
       rawText = rawText ? rawText + '\n\n— back side —\n\n' + r.text : r.text;
       mergedFields = mergedFields ? mergeCardParses(mergedFields, r.fields) : r.fields;
       fillForm(mergedFields);
       if (bar) bar.style.width = '100%';
-      if (status) {
-        status.classList.add('ocr-done');
-        status.innerHTML = `${SVG.check} <span>Back side scanned — extra details merged</span>`;
-      }
+      reportExtraction(r.fields, true);
     }).catch((err) => {
       console.warn(err);
       if (status) status.innerHTML = `${SVG.alert} <span>${esc(err.message || 'Back-side OCR failed')}</span>`;
@@ -1371,37 +1394,65 @@ function openReview(dataUrl) {
     toast('Fields filled — please verify ✓');
   });
 
-  // Run OCR (dual-pass: sparse + block, merged — see js/ocr.js)
-  if (dataUrl) {
-    ocrChain = ocrChain.then(() => recognizeCard(dataUrl, (m) => {
-      const status = backdrop.querySelector('#ocrStatus');
-      const bar = backdrop.querySelector('#ocrBar');
-      if (!status || !bar) return;
-      const msg = OCR_STATUS_MSG[m.status] || m.status;
-      status.innerHTML = `${SPINNER_DARK} <span>${esc(msg)}</span>`;
-      if (typeof m.progress === 'number') bar.style.width = Math.round(m.progress * 100) + '%';
-    }, { langs: OCR_LANGS })).then(({ text, fields }) => {
+  // Every scan has its own language decision. A manual rescan can replace
+  // previous auto-filled values, but must not overwrite user corrections.
+  const runFrontScan = (retry = false) => {
+    const retryButton = backdrop.querySelector('#retryOcr');
+    const select = backdrop.querySelector('#ocrLanguage');
+    const language = scanLanguage();
+    if (retryButton) retryButton.disabled = true;
+    if (select) select.disabled = true;
+    const status = backdrop.querySelector('#ocrStatus');
+    if (status) {
+      status.classList.remove('ocr-done');
+      status.innerHTML = `${SPINNER_DARK} <span>Preparing OCR…</span>`;
+    }
+    if (retry) {
+      for (const [key, value] of autoFilled) {
+        const input = form.querySelector(`[name="${key}"]`);
+        if (input && input.value === value) input.value = '';
+      }
+      autoFilled.clear();
+    }
+    ocrChain = ocrChain.then(async () => {
+      const result = await recognizeCard(dataUrl, (m) => {
+        const bar = backdrop.querySelector('#ocrBar');
+        if (!status || !bar) return;
+        const msg = OCR_STATUS_MSG[m.status] || m.status;
+        status.innerHTML = `${SPINNER_DARK} <span>${esc(msg)}</span>`;
+        if (typeof m.progress === 'number') bar.style.width = Math.round(m.progress * 100) + '%';
+      }, { langs: language });
+      // If a back image exists, rescan it in the selected language as well;
+      // otherwise retrying would silently discard its previous extraction.
+      let fields = result.fields;
+      let text = result.text;
+      if (retry && sides.back) {
+        const back = await recognizeCard(sides.back, null, { langs: language });
+        fields = mergeCardParses(fields, back.fields);
+        text += '\n\n— back side —\n\n' + back.text;
+      }
       rawText = text;
       mergedFields = fields;
       fillForm(fields);
-      const status = backdrop.querySelector('#ocrStatus');
       const bar = backdrop.querySelector('#ocrBar');
-      const scan = backdrop.querySelector('#scanOverlay');
-      if (scan) scan.remove();
+      backdrop.querySelector('#scanOverlay')?.remove();
       if (bar) bar.style.width = '100%';
-      if (status) {
-        status.classList.add('ocr-done');
-        status.innerHTML = `${SVG.check} <span>Details extracted — please verify &amp; edit if needed</span>`;
-      }
+      reportExtraction(fields);
     }).catch((err) => {
       console.warn(err);
-      const status = backdrop.querySelector('#ocrStatus');
-      const scan = backdrop.querySelector('#scanOverlay');
-      if (scan) scan.remove();
+      backdrop.querySelector('#scanOverlay')?.remove();
       if (status) {
+        status.classList.remove('ocr-done');
         status.innerHTML = `${SVG.alert} <span>${esc(err.message || 'OCR failed')}</span>`;
       }
+    }).finally(() => {
+      if (retryButton) retryButton.disabled = false;
+      if (select) select.disabled = false;
     });
+  };
+  if (dataUrl) {
+    backdrop.querySelector('#retryOcr').onclick = () => runFrontScan(true);
+    runFrontScan();
   }
 
   saveBtn.onclick = async () => {
