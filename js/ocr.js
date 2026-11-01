@@ -142,10 +142,11 @@ export async function recognizeCard(image, onProgress, opts) {
   //   sparse pass (PSM 11): unsharp-masked  → rescues small/soft text
   //   block  pass (PSM 6) : Otsu-binarized  → rescues blurred/noisy text
   // parseCardTextDual merges per field, so each pass contributes its wins.
-  let base = src, sparseImg = src, blockImg = src;
+  let base = src, sparseImg = src, blockImg = src, plainImg = src;
   try {
     base = preprocessForOcr(src);
     sparseImg = unsharpMask(base, 0.5);
+    plainImg = cloneImage(base);
     blockImg = otsuBinarize(cloneImage(base));
   } catch (e) { /* keep raw */ }
 
@@ -165,8 +166,12 @@ export async function recognizeCard(image, onProgress, opts) {
     try {
       const worker = await getWorker(language, onProgress);
       const PSM = window.Tesseract.PSM || {};
+      // Lab finding: Otsu binarization hurts Bengali conjuncts (56.1→52.7
+      // confidence) — whenever Bengali is in the language set, run the block
+      // pass on the grayscale image instead.
+      const hasBen = /(^|\+)ben(\+|$)/.test(language);
       const sparse = await recognizeWithPsm(worker, imgToCanvas(sparseImg), PSM.SPARSE_TEXT || '11');
-      const block = await recognizeWithPsm(worker, imgToCanvas(blockImg), PSM.SINGLE_BLOCK || '6');
+      const block = await recognizeWithPsm(worker, imgToCanvas(hasBen ? plainImg : blockImg), PSM.SINGLE_BLOCK || '6');
       results = [sparse, block];
     } catch (error) {
       // Dispose a failed worker so the next scan cannot reuse its bad state.

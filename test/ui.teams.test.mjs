@@ -219,5 +219,26 @@ ok($('[data-action="do-share"]'), 'chooser lists Apex Team to share with');
 ok(document.body.textContent.includes('Share to team'), 'chooser sheet open');
 while ($('.modal-backdrop')) { click(document.querySelector('.sheet [data-action="close-modal"]') || $('[data-action="close-modal"]')); await tick(20); }
 
+/* ---------- capture language selector -------------------------------------- */
+
+console.log('• capture language selector (upper-right pill)');
+click($('.fab'));
+await tick(40);
+ok($('#camLang'), 'language pill rendered in capture top bar');
+const langStart = $('#camLang').textContent;
+const ORDER = ['Auto', 'EN+বাং', 'EN', 'বাংলা'];
+const toVal = { Auto: 'auto', 'EN+বাং': 'eng+ben', EN: 'eng', 'বাংলা': 'ben' };
+ok(ORDER.includes(langStart), `pill shows a valid language (${langStart})`);
+click($('#camLang'));
+await tick(20);
+const langNext = $('#camLang').textContent;
+ok(langNext === ORDER[(ORDER.indexOf(langStart) + 1) % 4], `cycles on tap (${langStart} → ${langNext})`);
+for (let i = 0; i < 3; i++) { click($('#camLang')); await tick(20); }
+ok($('#camLang').textContent === langStart, 'cycles back to start after 4 taps');
+ok(localStorage.getItem('cv_ocr_lang') === toVal[langStart], 'selection persisted to localStorage');
+click($('#camClose'));
+await tick(30);
+ok(!$('#camLang'), 'capture overlay closed');
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

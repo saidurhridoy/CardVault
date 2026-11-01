@@ -999,6 +999,30 @@ async function openTeamAnalytics(orgId) {
 
 const cam = { stream: null, facing: 'environment', torch: false, video: null, torchTrack: null, onCaptured: null };
 
+/* ------------------------------------------------------------------ OCR language --
+   Two coordinated controls:
+   1. Capture screen pill (upper right) — quick "this card's language" choice,
+      persisted. Auto (default) = English first, bilingual retry when the OCR
+      finds confident Bengali evidence.
+   2. Review screen dropdown + "Rescan front" — pick a different language
+      AFTER seeing a bad result; re-scan replaces auto-filled values only,
+      never the user's own edits.                                   */
+
+const OCR_LANG_OPTIONS = ['auto', 'eng+ben', 'eng', 'ben'];
+const OCR_LANG_LABEL = { auto: 'Auto', 'eng+ben': 'EN+বাং', eng: 'EN', ben: 'বাংলা' };
+const OCR_LANG_NAME = { auto: 'Auto — English first, বাংলা retry', 'eng+ben': 'English + বাংলা', eng: 'English only', ben: 'বাংলা only' };
+
+function getOcrLang() {
+  const v = safeStore.get('cv_ocr_lang');
+  return OCR_LANG_OPTIONS.includes(v) ? v : OCR_LANGS; // fall back to config default
+}
+
+function setOcrLang(lang) {
+  safeStore.set('cv_ocr_lang', lang);
+  const pill = $('#camLang');
+  if (pill) pill.textContent = OCR_LANG_LABEL[lang] || lang;
+}
+
 async function openCapture(onCaptured) {
   const isBack = typeof onCaptured === 'function';
   cam.onCaptured = isBack ? onCaptured : null;
@@ -1011,6 +1035,7 @@ async function openCapture(onCaptured) {
     <div class="cam-top">
       <button class="cam-btn" id="camClose" aria-label="Close">${SVG.x}</button>
       <div class="cam-title">${isBack ? 'Scan back side' : 'Scan card'}</div>
+      <button class="cam-btn cam-lang" id="camLang" aria-label="Scan language" title="Scan language — tap to change">${OCR_LANG_LABEL[getOcrLang()]}</button>
       <button class="cam-btn" id="camFlip" aria-label="Flip camera" title="Flip camera">${SVG.flip}</button>
     </div>
     <div class="cam-error" id="camError" hidden>
@@ -1034,6 +1059,12 @@ async function openCapture(onCaptured) {
   const fileInput = el.querySelector('#camFile');
 
   el.querySelector('#camClose').onclick = () => requestCloseTop();
+  el.querySelector('#camLang').onclick = () => {
+    const cur = getOcrLang();
+    const next = OCR_LANG_OPTIONS[(OCR_LANG_OPTIONS.indexOf(cur) + 1) % OCR_LANG_OPTIONS.length];
+    setOcrLang(next);
+    toast(`Scanning language: ${OCR_LANG_NAME[next]}`, 'info', 2200);
+  };
   el.querySelector('#camFlip').onclick = async () => {
     cam.facing = cam.facing === 'environment' ? 'user' : 'environment';
     stopCamera();
@@ -1282,9 +1313,10 @@ function openReview(dataUrl) {
             <div style="display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap">
               <label for="ocrLanguage">Card language</label>
               <select id="ocrLanguage" class="input" style="width:auto">
-                <option value="auto" ${OCR_LANGS === 'auto' ? 'selected' : ''}>Auto</option>
-                <option value="eng" ${OCR_LANGS === 'eng' ? 'selected' : ''}>English only</option>
-                <option value="eng+ben" ${['ben','eng+ben'].includes(OCR_LANGS) ? 'selected' : ''}>বাংলা + English</option>
+                <option value="auto" ${getOcrLang() === 'auto' ? 'selected' : ''}>Auto</option>
+                <option value="eng" ${getOcrLang() === 'eng' ? 'selected' : ''}>English only</option>
+                <option value="ben" ${getOcrLang() === 'ben' ? 'selected' : ''}>বাংলা only</option>
+                <option value="eng+ben" ${getOcrLang() === 'eng+ben' ? 'selected' : ''}>বাংলা + English</option>
               </select>
               <button type="button" class="btn btn-outline btn-sm" id="retryOcr">Rescan front</button>
             </div>
