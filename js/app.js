@@ -1358,8 +1358,11 @@ function openReview(dataUrl) {
     const count = countContactFields(fields);
     const complete = !!fields?.name && count >= 3;
     status.classList.toggle('ocr-done', complete);
+    const noRawText = !String(rawText || '').trim(); // OCR read literally nothing
     const message = count === 0
-      ? 'No contact details found — try English only, a clearer photo, or enter details manually.'
+      ? (noRawText
+          ? 'Couldn\u2019t read anything \u2014 if this was the first scan, the OCR engine was still downloading. Tap \u201cRescan front\u201d \u2014 it\u2019s faster now.'
+          : 'No contact details found — try English only, a clearer photo, or enter details manually.')
       : complete ? (back ? 'Back side scanned — verify the merged details.' : 'Details extracted — please verify & edit if needed.')
       : `Only ${count} fields found — check them and enter missing details.`;
     status.innerHTML = `${complete ? SVG.check : SVG.alert} <span>${esc(message)}</span>`;

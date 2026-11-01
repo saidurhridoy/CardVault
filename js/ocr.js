@@ -162,37 +162,52 @@ export async function recognizeCard(image, onProgress, opts) {
   };
 
   const runPasses = async (language) => {
-    let results;
-    try {
-      const worker = await getWorker(language, onProgress);
-      const PSM = window.Tesseract.PSM || {};
-      // Lab finding: Otsu binarization hurts Bengali conjuncts (56.1→52.7
-      // confidence) — whenever Bengali is in the language set, run the block
-      // pass on the grayscale image instead.
-      const hasBen = /(^|\+)ben(\+|$)/.test(language);
-      const sparse = await recognizeWithPsm(worker, imgToCanvas(sparseImg), PSM.SPARSE_TEXT || '11');
-      const block = await recognizeWithPsm(worker, imgToCanvas(hasBen ? plainImg : blockImg), PSM.SINGLE_BLOCK || '6');
-      results = [sparse, block];
-    } catch (error) {
-      // Dispose a failed worker so the next scan cannot reuse its bad state.
+    const attempt = async () => {
+      let results;
+      try {
+        const worker = await getWorker(language, onProgress);
+        const PSM = window.Tesseract.PSM || {};
+        // Lab finding: Otsu binarization hurts Bengali conjuncts (56.1→52.7
+        // confidence) — whenever Bengali is in the language set, run the block
+        // pass on the grayscale image instead.
+        const hasBen = /(^|\+)ben(\+|$)/.test(language);
+        const sparse = await recognizeWithPsm(worker, imgToCanvas(sparseImg), PSM.SPARSE_TEXT || '11');
+        const block = await recognizeWithPsm(worker, imgToCanvas(hasBen ? plainImg : blockImg), PSM.SINGLE_BLOCK || '6');
+        results = [sparse, block];
+      } catch (error) {
+        // Dispose a failed worker so the next scan cannot reuse its bad state.
+        if (_worker) { try { await _worker.terminate(); } catch {} }
+        _worker = null; _workerLangs = null;
+        const res = await window.Tesseract.recognize(imgToCanvas(base), language, {
+          logger: m => { if (onProgress) onProgress(m); }
+        });
+        results = [res?.data || { text: '' }];
+      }
+      const texts = results.map(data => data.text || '');
+      return {
+        text: texts.join('\n').trim(),
+        fields: texts.length === 2 ? parseCardTextDual(...texts) : parseCardText(texts[0]),
+        results,
+      };
+    };
+    let out = await attempt();
+    if (!out.text) {
+      // A first scan can complete with EMPTY text when the engine/language
+      // data download was interrupted mid-flight (seen on iOS first use) —
+      // not an error Tesseract reports. Dispose the worker and retry once
+      // with fresh state before giving up.
       if (_worker) { try { await _worker.terminate(); } catch {} }
       _worker = null; _workerLangs = null;
-      const res = await window.Tesseract.recognize(imgToCanvas(base), language, {
-        logger: m => { if (onProgress) onProgress(m); }
-      });
-      results = [res?.data || { text: '' }];
+      out = await attempt();
     }
-    const texts = results.map(data => data.text || '');
-    return {
-      text: texts.join('\n').trim(),
-      fields: texts.length === 2 ? parseCardTextDual(...texts) : parseCardText(texts[0]),
-      results,
-    };
+    return out;
   };
 
   // Auto always starts with English; neither the previous card nor UI language
   // determines this card's script. Explicit English never loads Bengali.
-  if (langs !== 'auto') return runPasses(langs === 'ben' ? 'eng+ben' : langs);
+  // 'ben' really runs the Bengali model (lab: ben-only captures 100% of the
+  // বাংলা text vs 64% with the bilingual model — right for pure Bengali cards).
+  if (langs !== 'auto') return runPasses(langs);
   const english = await runPasses('eng');
   const count = countContactFields(english.fields);
   const lowConfidence = english.results.some(data =>
