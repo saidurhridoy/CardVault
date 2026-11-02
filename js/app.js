@@ -1777,6 +1777,7 @@ function openSettings() {
         ${'contacts' in navigator ? `<button class="menu-item" data-action="import-contacts">${SVG.user}<span>Import from device contacts<span class="menu-item-sub">Pick people from your phone's address book</span></span></button>` : ''}
         <button class="menu-item" data-action="export-vcf">${SVG.download}<span>Export all contacts (.vcf)<span class="menu-item-sub">Import into Google/Apple contacts</span></span></button>
         <button class="menu-item" data-action="export-json">${SVG.file}<span>Export backup (JSON)<span class="menu-item-sub">Fields only — keep it somewhere safe</span></span></button>
+        ${!window.CARDVAULT_NATIVE ? `<a class="menu-item" href="https://github.com/saidurhridoy/CardVault/releases/latest" target="_blank" rel="noopener">${SVG.phone}<span>Get the Android app<span class="menu-item-sub">Standalone APK — works offline, Android 7+</span></span></a>` : ''}
         ${isCloud ? `
           <button class="menu-item" data-action="change-password">${SVG.lock}<span>Change password</span></button>
           <button class="menu-item" id="importDemoBtn" hidden>${SVG.upload}<span>Import demo cards<span class="menu-item-sub" id="importDemoSub"></span></span></button>` : ''}

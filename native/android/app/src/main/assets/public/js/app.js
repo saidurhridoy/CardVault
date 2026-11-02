@@ -7,12 +7,13 @@
 
 import { IS_CONFIGURED, APP_NAME, APP_VERSION, OAUTH_PROVIDERS, OCR_LANGS } from './config.js';
 import * as db from './db.js';
-import { recognizeCard, parseCardText, mergeCardParses } from './ocr.js';
+import { recognizeCard, parseCardText, mergeCardParses, countContactFields } from './ocr.js';
 import { buildVCard, buildVCardCollection, vcardFileName } from './vcard.js';
+import { computeTeamAnalytics } from './analytics.js';
 import {
   $, esc, debounce, toast, uid, formatDate, initials, gradientFor,
   copyText, fileToDataUrl, downscaleDataUrl, dataUrlToBlob, smallPhotoBase64,
-  downloadText, downloadBlob, safeStore, titleCaseIfShouting
+  downloadText, downloadBlob, safeStore, titleCaseIfShouting, coverRectToVideo
 } from './util.js';
 
 /* ---------------------------------------------------------------- icons -- */
@@ -37,6 +38,7 @@ const SVG = {
   zap: I('<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>'),
   image: I('<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/>'),
   sliders: I('<line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>'),
+  users: I('<path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>'),
   logout: I('<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>'),
   upload: I('<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/>'),
   check: I('<polyline points="20 6 9 17 4 12"/>'),
@@ -69,7 +71,11 @@ const state = {
   query: '',
   sort: 'newest',
   loading: false,
-  offline: false
+  offline: false,
+  teams: [],           // orgs I belong to (cloud)
+  pendingInvites: [],  // org invites addressed to my email
+  activeTeam: null,    // org being viewed (team vault mode)
+  teamMembers: []     // members of activeTeam (for attribution + analytics)
 };
 
 const store = {
@@ -193,6 +199,7 @@ function confirmDialog(message, confirmLabel = 'Confirm', { danger = true } = {}
 async function init() {
   bindGlobalEvents();
   registerServiceWorker();
+  maybeShowIosInstallTip();
 
   const params = new URLSearchParams(location.search);
 
@@ -228,6 +235,24 @@ async function init() {
     console.error(err);
     renderSetup({ sdkOffline: true });
   }
+}
+
+/* iPhone users don't need the App Store — the PWA runs fullscreen with its
+   own icon and camera once added to the Home Screen. Nudge them once.   */
+function maybeShowIosInstallTip() {
+  try {
+    if (window.CARDVAULT_NATIVE) return;
+    const isIOS = /iphone|ipad|ipod/i.test(navigator.userAgent) ||
+      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    const standalone = window.matchMedia('(display-mode: standalone)').matches ||
+      window.navigator.standalone === true;
+    if (!isIOS || standalone) return;
+    if (localStorage.getItem('cv_ios_tip_shown')) return;
+    localStorage.setItem('cv_ios_tip_shown', '1');
+    setTimeout(() => {
+      toast("📲 Install CardVault like an app — tap the Share (⬆️) button, then 'Add to Home Screen'", 'info', 9000);
+    }, 1500);
+  } catch (e) { /* never block boot */ }
 }
 
 function registerServiceWorker() {
@@ -406,7 +431,39 @@ function enterApp() {
   state.user = db.user();
   renderMain();
   loadCards();
-  if (state.mode === 'cloud') maybeOfferDemoImport();
+  if (state.mode === 'cloud') {
+    maybeOfferDemoImport();
+    refreshTeams(); // quiet — surfaces invites & enables "share to team"
+  }
+}
+
+/** Load my teams + pending invites in the background (cloud only). */
+async function refreshTeams() {
+  if (state.mode !== 'cloud') return;
+  try {
+    state.teams = await db.listMyOrgs();
+    state.pendingInvites = await db.myPendingInvites();
+    if (state.pendingInvites.length) {
+      toast(`📬 You have ${state.pendingInvites.length} team invitation${state.pendingInvites.length > 1 ? 's' : ''} — open Teams`, 'info', 5000);
+    }
+  } catch (err) {
+    console.warn('Teams unavailable:', err.message);
+    state.teams = [];
+    state.pendingInvites = [];
+  }
+}
+
+/** Banner shown while browsing a team vault instead of personal cards. */
+function updateTeamBanner() {
+  const el = $('#teamBanner');
+  if (!el) return;
+  if (!state.activeTeam) { el.innerHTML = ''; return; }
+  el.innerHTML = `
+    <div class="offline-banner" style="display:flex;gap:10px;align-items:center">
+      ${SVG.users}<span style="flex:1"><b>${esc(state.activeTeam.name)}</b> — team vault</span>
+      <button class="btn btn-outline btn-sm" data-action="team-analytics">${SVG.sliders} Insights</button>
+      <button class="btn btn-outline btn-sm" data-action="team-exit">Exit</button>
+    </div>`;
 }
 
 async function enterDemo() {
@@ -429,11 +486,13 @@ function renderMain() {
           ${state.mode === 'local' ? '<span class="chip chip-demo">Demo · this device</span>' : ''}
         </div>
         <div class="topbar-actions">
+          ${state.mode === 'cloud' ? `<button class="icon-btn" data-action="teams" aria-label="Team vaults" title="Team vaults">${SVG.users}</button>` : ''}
           <button class="icon-btn" data-action="settings" aria-label="Settings" title="Settings">${SVG.sliders}</button>
         </div>
       </div>
     </header>
     <main class="main">
+      <div id="teamBanner"></div>
       <div class="toolbar">
         <div class="search">
           ${SVG.search}
@@ -450,7 +509,7 @@ function renderMain() {
       <p class="count-line" id="countLine"></p>
       <div id="grid" class="grid" aria-live="polite"></div>
     </main>
-    <button class="fab" data-action="capture" aria-label="Scan a new card" title="Scan a card">${SVG.camera}</button>`;
+    ${state.activeTeam ? '' : `<button class="fab" data-action="capture" aria-label="Scan a new card" title="Scan a card">${SVG.camera}</button>`}`;
 
   const si = $('#searchInput');
   si.addEventListener('input', debounce(() => {
@@ -467,6 +526,27 @@ function renderMain() {
 async function loadCards() {
   state.loading = true;
   renderGrid();
+  if (state.activeTeam) {
+    // ---- team vault mode: shared cards + member list (no offline cache)
+    try {
+      state.teamMembers = await db.listMembers(state.activeTeam.id);
+      state.cards = await db.listOrgCards(state.activeTeam.id);
+      state.offline = false;
+    } catch (err) {
+      console.error(err);
+      toast(err.message || 'Could not load the team vault', 'error', 5000);
+      state.activeTeam = null;
+      state.cards = [];
+      updateTeamBanner();
+      state.loading = false;
+      return loadCards();
+    }
+    state.loading = false;
+    updateTeamBanner();
+    renderGrid();
+    hydrateImages();
+    return;
+  }
   try {
     state.cards = await store.list();
     state.offline = false;
@@ -483,6 +563,7 @@ async function loadCards() {
     toast('Could not reach the cloud — showing cached copy', 'error');
   }
   state.loading = false;
+  updateTeamBanner();
   renderGrid();
   if (state.mode === 'cloud') hydrateImages();
 }
@@ -531,7 +612,10 @@ function avatarHtml(label, extraStyle = '') {
 function tileHtml(c) {
   const label = c.name || c.company || 'Untitled';
   const imgUrl = state.mode === 'local' ? (c.image_data || null) : (c._imgUrl || null);
-  const sub = [c.designation, c.company].filter(Boolean).join(' · ') || c.email || c.phone || '';
+  let sub = [c.designation, c.company].filter(Boolean).join(' · ') || c.email || c.phone || '';
+  if (state.activeTeam && c.user_id !== state.user?.id) {
+    sub = (sub ? sub + ' · ' : '') + 'by ' + memberName(c.user_id);
+  }
   return `
     <article class="tile" data-action="open-detail" data-id="${esc(c.id)}" tabindex="0" role="button" aria-label="${esc(label)}">
       <div class="tile-img">
@@ -558,7 +642,13 @@ function renderGrid() {
   }
 
   if (!state.cards.length) {
-    grid.innerHTML = `
+    grid.innerHTML = state.activeTeam ? `
+      <div class="empty" style="grid-column:1/-1">
+        ${SVG.users}
+        <h3>Nothing shared yet</h3>
+        <p>Cards shared to <b>${esc(state.activeTeam.name)}</b> will appear here. Exit the team view, open one of your cards and tap “Share to team”.</p>
+        <button class="btn btn-primary btn-lg" data-action="team-exit">${SVG.users} Back to my vault</button>
+      </div>` : `
       <div class="empty" style="grid-column:1/-1">
         ${SVG.cards}
         <h3>No cards yet</h3>
@@ -592,9 +682,346 @@ function setCountLine(text) {
   if (el) el.textContent = text;
 }
 
+/* ============================================================ teams      -- */
+
+const teamMemberCache = new Map(); // orgId -> members[]
+let manageOpenOrgId = null;
+
+function memberName(userId) {
+  const m = (state.teamMembers || []).find((x) => x.user_id === userId);
+  return m ? (m.name || m.email || 'Member') : 'Former member';
+}
+
+async function openTeams() {
+  if (state.mode !== 'cloud') return toast('Team vaults need a cloud account', 'info');
+  manageOpenOrgId = null;
+  const backdrop = openSheet(`
+    ${sheetHead('Team vaults')}
+    <div class="sheet-body" id="teamsBody">Loading…</div>`, { wide: true });
+  await renderTeamsBody(backdrop);
+}
+
+async function renderTeamsBody(backdrop) {
+  const body = (backdrop || document).querySelector?.('#teamsBody');
+  if (!body) return;
+  body.innerHTML = `${SPINNER} Loading teams…`;
+  let teams, invites, members;
+  try {
+    [teams, invites] = await Promise.all([db.listMyOrgs(), db.myPendingInvites()]);
+    state.teams = teams;
+    state.pendingInvites = invites;
+  } catch (err) {
+    body.innerHTML = `
+      <div class="notice notice-warn">${SVG.alert}<span><b>${esc(err.message)}</b><br>
+      In Supabase: SQL Editor → paste <code>supabase/teams.sql</code> → Run, then reload this page.</span></div>`;
+    return;
+  }
+  if (manageOpenOrgId && !teams.some((t) => t.id === manageOpenOrgId)) manageOpenOrgId = null;
+  if (manageOpenOrgId) {
+    try { members = await db.listMembers(manageOpenOrgId); teamMemberCache.set(manageOpenOrgId, members); }
+    catch (e) { members = teamMemberCache.get(manageOpenOrgId) || []; }
+  }
+
+  const inviteHtml = invites.length ? `
+    <h3 class="settings-h" style="margin-top:4px">Invitations</h3>
+    ${invites.map((i) => `
+      <div style="display:flex;gap:10px;align-items:center;padding:10px 0;border-bottom:1px solid rgba(0,0,0,.08)">
+        <div style="flex:1"><b>${esc(i.org.name)}</b><br><span class="dim">Team invitation</span></div>
+        <button class="btn btn-primary btn-sm" data-action="team-accept" data-id="${esc(i.id)}">Accept</button>
+        <button class="btn btn-outline btn-sm" data-action="team-decline" data-id="${esc(i.id)}">✕</button>
+      </div>`).join('')}` : '';
+
+  const teamRows = teams.length ? `
+    <h3 class="settings-h" style="margin-top:14px">Your teams</h3>
+    ${teams.map((t) => `
+      <div style="padding:12px 0;border-bottom:1px solid rgba(0,0,0,.08)">
+        <div style="display:flex;gap:10px;align-items:center">
+          <div style="flex:1;min-width:0">
+            <b>${esc(t.name)}</b> ${t.role === 'owner' ? '<span class="chip chip-demo">Owner</span>' : ''}
+            <br><span class="dim">${t.role === 'owner' ? 'You manage this team' : 'Member'}</span>
+          </div>
+          <button class="btn btn-outline btn-sm" data-action="team-open" data-id="${esc(t.id)}">Open</button>
+          <button class="btn btn-outline btn-sm" data-action="team-manage" data-id="${esc(t.id)}">${manageOpenOrgId === t.id ? 'Close' : 'Manage'}</button>
+        </div>
+        ${manageOpenOrgId === t.id ? renderManageSection(t, members || []) : ''}
+      </div>`).join('')}` : '';
+
+  body.innerHTML = `
+    ${inviteHtml}
+    ${teamRows}
+    <h3 class="settings-h" style="margin-top:18px">Create a team</h3>
+    <p class="dim" style="margin:0 0 8px">A shared vault for your company or sales team — everyone sees the cards you share, and you keep your private vault separate.</p>
+    <div style="display:flex;gap:8px">
+      <input class="input" id="newTeamName" maxlength="80" placeholder="e.g. Apex Sales Team" style="flex:1">
+      <button class="btn btn-primary btn-sm" data-action="team-create">${SVG.check} Create</button>
+    </div>`;
+  const input = body.querySelector('#newTeamName');
+  if (input) input.addEventListener('keydown', (e) => { if (e.key === 'Enter') createTeamFromSheet(); });
+}
+
+function renderManageSection(org, members) {
+  const isOwner = org.role === 'owner';
+  const rows = members.map((m) => `
+    <div style="display:flex;gap:8px;align-items:center;padding:6px 0">
+      <div style="flex:1;min-width:0">${esc(m.name || m.email || 'Member')}
+        ${m.role === 'owner' ? '<span class="chip chip-demo">Owner</span>' : ''}
+        <br><span class="dim" style="font-size:.8rem">${esc(m.email || '')}</span></div>
+      ${isOwner && m.role !== 'owner' ? `<button class="btn btn-outline btn-sm" data-action="team-remove-member" data-id="${esc(org.id)}" data-user="${esc(m.user_id)}">Remove</button>` : ''}
+    </div>`).join('');
+  return `
+    <div style="margin-top:10px;padding:12px;background:rgba(0,0,0,.03);border-radius:12px">
+      <div style="font-weight:600;margin-bottom:4px">Members (${members.length})</div>
+      ${rows || '<p class="dim">No members yet.</p>'}
+      ${isOwner ? `
+        <div style="display:flex;gap:8px;margin-top:10px">
+          <input class="input" id="inviteEmail-${esc(org.id)}" placeholder="teammate@company.com" style="flex:1">
+          <button class="btn btn-primary btn-sm" data-action="team-invite" data-id="${esc(org.id)}">Invite</button>
+        </div>
+        <p class="dim" style="font-size:.8rem;margin:6px 0 0">They see the invitation in their Teams menu after signing up with this email.</p>
+        <div style="margin-top:12px;display:flex;justify-content:space-between;align-items:center">
+          <button class="btn btn-outline btn-sm" data-action="team-analytics" data-id="${esc(org.id)}">${SVG.sliders} Insights</button>
+          <button class="btn btn-outline btn-sm" style="color:#b91c1c" data-action="team-delete" data-id="${esc(org.id)}">Delete team</button>
+        </div>` : `
+        <div style="margin-top:12px">
+          <button class="btn btn-outline btn-sm" data-action="team-leave" data-id="${esc(org.id)}" style="color:#b91c1c">Leave team</button>
+        </div>`}
+    </div>`;
+}
+
+async function createTeamFromSheet() {
+  const input = document.querySelector('#newTeamName');
+  const name = input?.value?.trim();
+  if (!name) return toast('Give the team a name', 'error');
+  try {
+    await db.createOrg(name);
+    toast('Team created ✓ Now invite your teammates');
+    manageOpenOrgId = null;
+    await renderTeamsBody();
+  } catch (err) { toast(err.message || 'Could not create the team', 'error'); }
+}
+
+async function inviteFromSheet(orgId) {
+  const input = document.getElementById('inviteEmail-' + orgId);
+  try {
+    await db.inviteMember(orgId, input?.value);
+    input.value = '';
+    toast('Invitation saved ✓ They will see it in their Teams menu');
+    await renderTeamsBody();
+  } catch (err) { toast(err.message || 'Could not invite', 'error'); }
+}
+
+async function acceptInviteFlow(inviteId) {
+  try {
+    await db.acceptInvite(inviteId);
+    toast('You joined the team ✓');
+    manageOpenOrgId = null;
+    await renderTeamsBody();
+  } catch (err) { toast(err.message || 'Could not accept', 'error'); }
+}
+
+async function declineInviteFlow(inviteId) {
+  try { await db.declineInvite(inviteId); await renderTeamsBody(); }
+  catch (err) { toast(err.message || 'Could not decline', 'error'); }
+}
+
+async function removeMemberFlow(orgId, userId) {
+  const ok = await confirmDialog('Remove this member from the team?', 'Remove');
+  if (!ok) return;
+  try { await db.removeMember(orgId, userId); toast('Member removed'); await renderTeamsBody(); }
+  catch (err) { toast(err.message || 'Could not remove member', 'error'); }
+}
+
+async function leaveTeamFlow(orgId) {
+  const ok = await confirmDialog('Leave this team? Your shared cards stay with the team.', 'Leave team');
+  if (!ok) return;
+  try {
+    await db.leaveOrg(orgId);
+    if (state.activeTeam?.id === orgId) { state.activeTeam = null; loadCards(); }
+    toast('You left the team');
+    manageOpenOrgId = null;
+    await renderTeamsBody();
+  } catch (err) { toast(err.message || 'Could not leave', 'error'); }
+}
+
+async function deleteTeamFlow(orgId) {
+  const ok = await confirmDialog('Delete this team? Shared cards return to their owners private vaults.', 'Delete team');
+  if (!ok) return;
+  try {
+    await db.deleteOrg(orgId);
+    if (state.activeTeam?.id === orgId) { state.activeTeam = null; loadCards(); }
+    toast('Team deleted');
+    manageOpenOrgId = null;
+    await renderTeamsBody();
+  } catch (err) { toast(err.message || 'Could not delete', 'error'); }
+}
+
+function toggleManage(orgId) {
+  manageOpenOrgId = manageOpenOrgId === orgId ? null : orgId;
+  renderTeamsBody();
+}
+
+function openTeamView(orgId) {
+  const org = state.teams.find((t) => t.id === orgId);
+  if (!org) return;
+  state.activeTeam = org;
+  state.query = '';
+  closeAllOverlays();
+  renderMain();
+  loadCards();
+}
+
+function exitTeamView() {
+  state.activeTeam = null;
+  state.teamMembers = [];
+  renderMain();
+  loadCards();
+}
+
+/** Small chooser: which team should this card be shared with? */
+function openShareChooser(cardId) {
+  if (!state.teams.length) {
+    return toast('Create a team first (Teams button in the header)', 'info', 4500);
+  }
+  openSheet(`
+    ${sheetHead('Share to team')}
+    <div class="sheet-body">
+      <p class="dim" style="margin-top:0">Everyone in the team will be able to see this card in the shared vault. It also stays in your private vault.</p>
+      ${state.teams.map((t) => `
+        <button class="btn btn-outline btn-block" style="margin-bottom:8px;justify-content:flex-start" data-action="do-share" data-id="${esc(cardId)}" data-org="${esc(t.id)}">
+          ${SVG.users} ${esc(t.name)}
+        </button>`).join('')}
+    </div>`);
+}
+
+async function doShare(cardId, orgId) {
+  try {
+    await db.shareCardToOrg(cardId, orgId);
+    const t = state.teams.find((x) => x.id === orgId);
+    toast(`Shared with ${t ? t.name : 'the team'} ✓`);
+    closeAllOverlays();
+    const c = state.cards.find((x) => x.id === cardId);
+    if (c) { c.org_id = orgId; openDetail(cardId); }
+  } catch (err) { toast(err.message || 'Could not share', 'error'); }
+}
+
+async function doUnshare(cardId) {
+  try {
+    await db.unshareCard(cardId);
+    toast('Card is private again ✓');
+    const c = state.cards.find((x) => x.id === cardId);
+    if (c) { c.org_id = null; openDetail(cardId); }
+  } catch (err) { toast(err.message || 'Could not unshare', 'error'); }
+}
+
+/** Team insights: duplicates, shared relationships, stale contacts, who-knows-whom. */
+async function openTeamAnalytics(orgId) {
+  const org = (orgId && state.teams.find((t) => t.id === orgId)) || state.activeTeam;
+  if (!org) return;
+  openSheet(`
+    ${sheetHead(`Insights — ${esc(org.name)}`)}
+    <div class="sheet-body" id="teamAnalyticsBody">${SPINNER} Crunching the vault…</div>`, { wide: true });
+  const body = document.querySelector('#teamAnalyticsBody');
+  if (!body) return;
+  let cards, members;
+  try {
+    if (state.activeTeam?.id === org.id && state.cards.length) {
+      members = state.teamMembers;
+      cards = state.cards;
+    } else {
+      [members, cards] = await Promise.all([db.listMembers(org.id), db.listOrgCards(org.id)]);
+    }
+  } catch (err) {
+    body.innerHTML = `<div class="notice notice-warn">${SVG.alert}<span>${esc(err.message)}</span></div>`;
+    return;
+  }
+  const a = computeTeamAnalytics(cards, members);
+  const rel = a.duplicates.filter((d) => d.shared).slice(0, 10);
+  const own = a.duplicates.filter((d) => !d.shared).slice(0, 10);
+  body.innerHTML = `
+    <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px;text-align:center;margin-bottom:14px">
+      ${[
+        [a.totalCards, 'cards'],
+        [a.activity.length, 'members'],
+        [a.crossMemberContacts, 'shared<br>contacts'],
+        [a.duplicateGroups, 'duplicate<br>groups']
+      ].map(([n, l]) => `
+        <div style="background:rgba(79,70,229,.07);border-radius:12px;padding:10px 4px">
+          <div style="font-size:1.5rem;font-weight:700;color:#4f46e5">${n}</div>
+          <div class="dim" style="font-size:.75rem">${l}</div>
+        </div>`).join('')}
+    </div>
+
+    ${a.whoKnowsWhom.length ? `
+      <h3 class="settings-h">Who knows whom</h3>
+      ${a.whoKnowsWhom.slice(0, 8).map((p) => `
+        <div style="padding:8px 0;border-bottom:1px solid rgba(0,0,0,.08)">
+          <b>${esc(p.a)}</b> ↔ <b>${esc(p.b)}</b>
+          <br><span class="dim">${p.sharedCount} shared contact${p.sharedCount > 1 ? 's' : ''} · ${esc(p.sharedCompanies.slice(0, 3).join(', '))}</span>
+        </div>`).join('')}` : ''}
+
+    ${rel.length ? `
+      <h3 class="settings-h" style="margin-top:14px">Known by several of you (${rel.length})</h3>
+      ${rel.map((d) => `
+        <div style="padding:8px 0;border-bottom:1px solid rgba(0,0,0,.08)">
+          <b>${esc(d.label)}</b>${d.company ? ` <span class="dim">· ${esc(d.company)}</span>` : ''}
+          <br><span class="dim">Known by ${esc(d.knownBy.join(' + '))}</span>
+        </div>`).join('')}` : ''}
+
+    ${own.length ? `
+      <h3 class="settings-h" style="margin-top:14px">Duplicates to clean up (${own.length})</h3>
+      ${own.map((d) => `
+        <div style="padding:8px 0;border-bottom:1px solid rgba(0,0,0,.08)">
+          ${esc(d.label)}${d.company ? ` <span class="dim">· ${esc(d.company)}</span>` : ''}
+          <br><span class="dim">Saved ${d.cards.length}× by ${esc(d.knownBy[0])} — consider deleting one</span>
+        </div>`).join('')}` : ''}
+
+    ${a.topCompanies.length ? `
+      <h3 class="settings-h" style="margin-top:14px">Top companies in the vault</h3>
+      ${a.topCompanies.map((c) => `
+        <div style="display:flex;gap:10px;padding:6px 0;border-bottom:1px solid rgba(0,0,0,.08)">
+          <div style="flex:1">${esc(c.company)}</div><b>${c.count}</b>
+        </div>`).join('')}` : ''}
+
+    ${a.stale.length ? `
+      <details class="rawtext" style="margin-top:14px">
+        <summary>Stale contacts — added 6+ months ago (${a.stale.length})</summary>
+        ${a.stale.slice(0, 20).map((s) => `<div style="padding:6px 0;border-bottom:1px solid rgba(0,0,0,.08)">${esc(s.name)}${s.company ? ` <span class="dim">· ${esc(s.company)}</span>` : ''}<br><span class="dim">Added by ${esc(s.addedBy)} · ${esc(formatDate(s.created_at))}</span></div>`).join('')}
+      </details>` : ''}
+
+    ${a.activity.length ? `
+      <details class="rawtext" style="margin-top:8px">
+        <summary>Member activity</summary>
+        ${a.activity.map((m) => `<div style="display:flex;gap:10px;padding:6px 0;border-bottom:1px solid rgba(0,0,0,.08)"><div style="flex:1">${esc(m.name)} ${m.role === 'owner' ? '<span class="chip chip-demo">Owner</span>' : ''}<br><span class="dim" style="font-size:.8rem">${esc(m.email)}</span></div><b>${m.cards}</b></div>`).join('')}
+      </details>` : ''}`;
+}
+
 /* ============================================================ capture    -- */
 
 const cam = { stream: null, facing: 'environment', torch: false, video: null, torchTrack: null, onCaptured: null };
+
+/* ------------------------------------------------------------------ OCR language --
+   Two coordinated controls:
+   1. Capture screen pill (upper right) — quick "this card's language" choice,
+      persisted. Auto (default) = English first, bilingual retry when the OCR
+      finds confident Bengali evidence.
+   2. Review screen dropdown + "Rescan front" — pick a different language
+      AFTER seeing a bad result; re-scan replaces auto-filled values only,
+      never the user's own edits.                                   */
+
+const OCR_LANG_OPTIONS = ['auto', 'eng+ben', 'eng', 'ben'];
+const OCR_LANG_LABEL = { auto: 'Auto', 'eng+ben': 'EN+বাং', eng: 'EN', ben: 'বাংলা' };
+const OCR_LANG_NAME = { auto: 'Auto — English first, বাংলা retry', 'eng+ben': 'English + বাংলা', eng: 'English only', ben: 'বাংলা only' };
+
+function getOcrLang() {
+  const v = safeStore.get('cv_ocr_lang');
+  return OCR_LANG_OPTIONS.includes(v) ? v : OCR_LANGS; // fall back to config default
+}
+
+function setOcrLang(lang) {
+  safeStore.set('cv_ocr_lang', lang);
+  const pill = $('#camLang');
+  if (pill) pill.textContent = OCR_LANG_LABEL[lang] || lang;
+}
 
 async function openCapture(onCaptured) {
   const isBack = typeof onCaptured === 'function';
@@ -608,6 +1035,7 @@ async function openCapture(onCaptured) {
     <div class="cam-top">
       <button class="cam-btn" id="camClose" aria-label="Close">${SVG.x}</button>
       <div class="cam-title">${isBack ? 'Scan back side' : 'Scan card'}</div>
+      <button class="cam-btn cam-lang" id="camLang" aria-label="Scan language" title="Scan language — tap to change">${OCR_LANG_LABEL[getOcrLang()]}</button>
       <button class="cam-btn" id="camFlip" aria-label="Flip camera" title="Flip camera">${SVG.flip}</button>
     </div>
     <div class="cam-error" id="camError" hidden>
@@ -631,6 +1059,12 @@ async function openCapture(onCaptured) {
   const fileInput = el.querySelector('#camFile');
 
   el.querySelector('#camClose').onclick = () => requestCloseTop();
+  el.querySelector('#camLang').onclick = () => {
+    const cur = getOcrLang();
+    const next = OCR_LANG_OPTIONS[(OCR_LANG_OPTIONS.indexOf(cur) + 1) % OCR_LANG_OPTIONS.length];
+    setOcrLang(next);
+    toast(`Scanning language: ${OCR_LANG_NAME[next]}`, 'info', 2200);
+  };
   el.querySelector('#camFlip').onclick = async () => {
     cam.facing = cam.facing === 'environment' ? 'user' : 'environment';
     stopCamera();
@@ -721,16 +1155,52 @@ function captureFrame(el) {
   const video = cam.video;
   if (!video || !video.videoWidth) return toast('Camera not ready', 'error');
   const c = document.createElement('canvas');
-  c.width = video.videoWidth;
-  c.height = video.videoHeight;
-  c.getContext('2d').drawImage(video, 0, 0);
-  const raw = c.toDataURL('image/jpeg', 0.92);
+  const crop = guideCropRect(el, video);
+  if (crop) {
+    // Crop to what the user framed in the guide (plus a small margin) —
+    // keeps desk/hands/background out of the photo so OCR sees mostly card.
+    c.width = Math.round(crop.sw);
+    c.height = Math.round(crop.sh);
+    const ctx = c.getContext('2d');
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(video, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, c.width, c.height);
+  } else {
+    c.width = video.videoWidth;
+    c.height = video.videoHeight;
+    c.getContext('2d').drawImage(video, 0, 0);
+  }
+  const raw = c.toDataURL('image/jpeg', 0.95);
   const cb = cam.onCaptured;
   cam.onCaptured = null;
   requestCloseTop(true); // also stops the camera via onClose
-  downscaleDataUrl(raw, 1600, 0.85)
+  downscaleDataUrl(raw, 1600, 0.9)
     .then((dataUrl) => (cb ? cb(dataUrl) : openReview(dataUrl)))
     .catch(() => (cb ? cb(raw) : openReview(raw)));
+}
+
+/**
+ * Video-pixel rect matching the on-screen guide box (the frame the user is
+ * told to fit the card into), expanded by 6% so a card that overhangs the
+ * frame slightly is not cut off. Returns null when a fallback to the full
+ * frame is safer (guide hidden, camera not laid out yet, degenerate rect).
+ */
+function guideCropRect(el, video) {
+  const guide = el.querySelector('.cam-frame-box');
+  if (!guide) return null;
+  const gr = guide.getBoundingClientRect();
+  const vr = video.getBoundingClientRect();
+  if (!gr.width || !gr.height || !vr.width || !vr.height) return null;
+  const M = 0.06;
+  const rect = {
+    left: gr.left - vr.left - gr.width * M,
+    top: gr.top - vr.top - gr.height * M,
+    width: gr.width * (1 + 2 * M),
+    height: gr.height * (1 + 2 * M)
+  };
+  const crop = coverRectToVideo(rect, vr.width, vr.height, video.videoWidth, video.videoHeight);
+  if (crop.sw < 50 || crop.sh < 50) return null;
+  return crop;
 }
 
 /** Stack front + back photos into one image (stored as the card photo). */
@@ -839,7 +1309,17 @@ function openReview(dataUrl) {
           <div class="ocr-box">
             <div class="ocr-status" id="ocrStatus">${SPINNER_DARK} <span>Preparing OCR…</span></div>
             <div class="progress"><div class="progress-bar" id="ocrBar"></div></div>
-            <p class="form-hint" style="margin:8px 0 0">First scan downloads the OCR engine (~5&nbsp;MB, English + Bengali), then it works offline.</p>
+            <p class="form-hint" style="margin:8px 0 0">First use downloads the OCR engine and selected language data. Later scans can work offline once these are cached.</p>
+            <div style="display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap">
+              <label for="ocrLanguage">Card language</label>
+              <select id="ocrLanguage" class="input" style="width:auto">
+                <option value="auto" ${getOcrLang() === 'auto' ? 'selected' : ''}>Auto</option>
+                <option value="eng" ${getOcrLang() === 'eng' ? 'selected' : ''}>English only</option>
+                <option value="ben" ${getOcrLang() === 'ben' ? 'selected' : ''}>বাংলা only</option>
+                <option value="eng+ben" ${getOcrLang() === 'eng+ben' ? 'selected' : ''}>বাংলা + English</option>
+              </select>
+              <button type="button" class="btn btn-outline btn-sm" id="retryOcr">Rescan front</button>
+            </div>
             <div id="backSideBox" style="margin-top:12px"></div>
           </div>
         </figure>` : `
@@ -861,11 +1341,31 @@ function openReview(dataUrl) {
   saveBtn.innerHTML = `${SVG.check} Save card`;
   backdrop.querySelector('.sheet-head').insertBefore(saveBtn, backdrop.querySelector('[data-action="close-modal"]'));
 
+  const autoFilled = new Map();
   const fillForm = (fields) => {
-    Object.entries(fields).forEach(([k, v]) => {
+    Object.entries(fields || {}).forEach(([k, v]) => {
       const input = form.querySelector(`[name="${k}"]`);
-      if (input && !input.value && v) input.value = v; // don't clobber user edits
+      if (input && !input.value && v) {
+        input.value = v; // never overwrite user edits
+        autoFilled.set(k, input.value);
+      }
     });
+  };
+  const scanLanguage = () => backdrop.querySelector('#ocrLanguage')?.value || OCR_LANGS;
+  const reportExtraction = (fields, back = false) => {
+    const status = backdrop.querySelector('#ocrStatus');
+    if (!status) return;
+    const count = countContactFields(fields);
+    const complete = !!fields?.name && count >= 3;
+    status.classList.toggle('ocr-done', complete);
+    const noRawText = !String(rawText || '').trim(); // OCR read literally nothing
+    const message = count === 0
+      ? (noRawText
+          ? 'Couldn\u2019t read anything \u2014 if this was the first scan, the OCR engine was still downloading. Tap \u201cRescan front\u201d \u2014 it\u2019s faster now.'
+          : 'No contact details found — try English only, a clearer photo, or enter details manually.')
+      : complete ? (back ? 'Back side scanned — verify the merged details.' : 'Details extracted — please verify & edit if needed.')
+      : `Only ${count} fields found — check them and enter missing details.`;
+    status.innerHTML = `${complete ? SVG.check : SVG.alert} <span>${esc(message)}</span>`;
   };
 
   /* ---- back side (logo / extra details) ---- */
@@ -908,15 +1408,12 @@ function openReview(dataUrl) {
         const msg = OCR_STATUS_MSG[m.status] || m.status;
         show(`${SPINNER_DARK} <span>Back side: ${esc(msg)}</span>`);
         if (typeof m.progress === 'number' && bar) bar.style.width = Math.round(m.progress * 100) + '%';
-      }, { langs: OCR_LANGS });
+      }, { langs: scanLanguage() });
       rawText = rawText ? rawText + '\n\n— back side —\n\n' + r.text : r.text;
       mergedFields = mergedFields ? mergeCardParses(mergedFields, r.fields) : r.fields;
       fillForm(mergedFields);
       if (bar) bar.style.width = '100%';
-      if (status) {
-        status.classList.add('ocr-done');
-        status.innerHTML = `${SVG.check} <span>Back side scanned — extra details merged</span>`;
-      }
+      reportExtraction(r.fields, true);
     }).catch((err) => {
       console.warn(err);
       if (status) status.innerHTML = `${SVG.alert} <span>${esc(err.message || 'Back-side OCR failed')}</span>`;
@@ -932,37 +1429,65 @@ function openReview(dataUrl) {
     toast('Fields filled — please verify ✓');
   });
 
-  // Run OCR (dual-pass: sparse + block, merged — see js/ocr.js)
-  if (dataUrl) {
-    ocrChain = ocrChain.then(() => recognizeCard(dataUrl, (m) => {
-      const status = backdrop.querySelector('#ocrStatus');
-      const bar = backdrop.querySelector('#ocrBar');
-      if (!status || !bar) return;
-      const msg = OCR_STATUS_MSG[m.status] || m.status;
-      status.innerHTML = `${SPINNER_DARK} <span>${esc(msg)}</span>`;
-      if (typeof m.progress === 'number') bar.style.width = Math.round(m.progress * 100) + '%';
-    }, { langs: OCR_LANGS })).then(({ text, fields }) => {
+  // Every scan has its own language decision. A manual rescan can replace
+  // previous auto-filled values, but must not overwrite user corrections.
+  const runFrontScan = (retry = false) => {
+    const retryButton = backdrop.querySelector('#retryOcr');
+    const select = backdrop.querySelector('#ocrLanguage');
+    const language = scanLanguage();
+    if (retryButton) retryButton.disabled = true;
+    if (select) select.disabled = true;
+    const status = backdrop.querySelector('#ocrStatus');
+    if (status) {
+      status.classList.remove('ocr-done');
+      status.innerHTML = `${SPINNER_DARK} <span>Preparing OCR…</span>`;
+    }
+    if (retry) {
+      for (const [key, value] of autoFilled) {
+        const input = form.querySelector(`[name="${key}"]`);
+        if (input && input.value === value) input.value = '';
+      }
+      autoFilled.clear();
+    }
+    ocrChain = ocrChain.then(async () => {
+      const result = await recognizeCard(dataUrl, (m) => {
+        const bar = backdrop.querySelector('#ocrBar');
+        if (!status || !bar) return;
+        const msg = OCR_STATUS_MSG[m.status] || m.status;
+        status.innerHTML = `${SPINNER_DARK} <span>${esc(msg)}</span>`;
+        if (typeof m.progress === 'number') bar.style.width = Math.round(m.progress * 100) + '%';
+      }, { langs: language });
+      // If a back image exists, rescan it in the selected language as well;
+      // otherwise retrying would silently discard its previous extraction.
+      let fields = result.fields;
+      let text = result.text;
+      if (retry && sides.back) {
+        const back = await recognizeCard(sides.back, null, { langs: language });
+        fields = mergeCardParses(fields, back.fields);
+        text += '\n\n— back side —\n\n' + back.text;
+      }
       rawText = text;
       mergedFields = fields;
       fillForm(fields);
-      const status = backdrop.querySelector('#ocrStatus');
       const bar = backdrop.querySelector('#ocrBar');
-      const scan = backdrop.querySelector('#scanOverlay');
-      if (scan) scan.remove();
+      backdrop.querySelector('#scanOverlay')?.remove();
       if (bar) bar.style.width = '100%';
-      if (status) {
-        status.classList.add('ocr-done');
-        status.innerHTML = `${SVG.check} <span>Details extracted — please verify &amp; edit if needed</span>`;
-      }
+      reportExtraction(fields);
     }).catch((err) => {
       console.warn(err);
-      const status = backdrop.querySelector('#ocrStatus');
-      const scan = backdrop.querySelector('#scanOverlay');
-      if (scan) scan.remove();
+      backdrop.querySelector('#scanOverlay')?.remove();
       if (status) {
+        status.classList.remove('ocr-done');
         status.innerHTML = `${SVG.alert} <span>${esc(err.message || 'OCR failed')}</span>`;
       }
+    }).finally(() => {
+      if (retryButton) retryButton.disabled = false;
+      if (select) select.disabled = false;
     });
+  };
+  if (dataUrl) {
+    backdrop.querySelector('#retryOcr').onclick = () => runFrontScan(true);
+    runFrontScan();
   }
 
   saveBtn.onclick = async () => {
@@ -1033,6 +1558,9 @@ function openDetail(id) {
   const web = c.website ? (/^https?:\/\//i.test(c.website) ? c.website : 'https://' + c.website) : '';
   const maps = c.address ? 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(c.address) : '';
   const imgUrl = state.mode === 'local' ? (c.image_data || null) : (c._imgUrl || null);
+  const isMine = state.mode === 'local' || c.user_id === state.user?.id;
+  const inTeamView = !!state.activeTeam;
+  const sharedOrg = c.org_id ? state.teams.find((t) => t.id === c.org_id) : null;
 
   const row = (icon, label, value, href) => `
     <div class="detail-row">
@@ -1071,12 +1599,20 @@ function openDetail(id) {
         ${maps ? `<a class="act" href="${esc(maps)}" target="_blank" rel="noopener">${SVG.map} Map</a>` : ''}
         <button class="act" data-action="vcard" data-id="${esc(c.id)}">${SVG.download} Save contact</button>
         <button class="act" data-action="share" data-id="${esc(c.id)}">${SVG.share} Share</button>
-        <button class="act" data-action="edit" data-id="${esc(c.id)}">${SVG.edit} Edit</button>
-        <button class="act act-danger" data-action="delete" data-id="${esc(c.id)}">${SVG.trash} Delete</button>
+        ${isMine ? `<button class="act" data-action="edit" data-id="${esc(c.id)}">${SVG.edit} Edit</button>` : ''}
+        ${isMine ? `<button class="act act-danger" data-action="delete" data-id="${esc(c.id)}">${SVG.trash} Delete</button>` : ''}
       </div>
+      ${state.mode === 'cloud' && isMine && !inTeamView ? (c.org_id
+        ? `<div class="detail-actions" style="padding-top:0">
+             <span class="act" style="cursor:default">${SVG.users} Shared with ${esc(sharedOrg ? sharedOrg.name : 'team')}</span>
+             <button class="act" data-action="unshare-card" data-id="${esc(c.id)}">${SVG.x} Unshare</button>
+           </div>`
+        : (state.teams.length ? `<div class="detail-actions" style="padding-top:0">
+             <button class="act" data-action="share-to-team" data-id="${esc(c.id)}">${SVG.users} Share to team…</button>
+           </div>` : '')) : ''}
       ${rows ? `<div class="detail-fields">${rows}</div>` : ''}
       ${c.raw_text ? `<details class="rawtext" style="margin:0 18px 14px"><summary>Scanned text</summary><pre>${esc(c.raw_text)}</pre></details>` : ''}
-      <p class="detail-meta">Added ${esc(formatDate(c.created_at))} · ${state.mode === 'local' ? 'demo mode' : 'cloud sync'}</p>
+      <p class="detail-meta">${inTeamView && !isMine ? `Added by ${esc(memberName(c.user_id))} · ` : ''}${esc(formatDate(c.created_at))} · ${state.mode === 'local' ? 'demo mode' : 'cloud sync'}</p>
     </div>`);
 
   // Resolve image asynchronously if not cached yet (cloud)
@@ -1241,6 +1777,7 @@ function openSettings() {
         ${'contacts' in navigator ? `<button class="menu-item" data-action="import-contacts">${SVG.user}<span>Import from device contacts<span class="menu-item-sub">Pick people from your phone's address book</span></span></button>` : ''}
         <button class="menu-item" data-action="export-vcf">${SVG.download}<span>Export all contacts (.vcf)<span class="menu-item-sub">Import into Google/Apple contacts</span></span></button>
         <button class="menu-item" data-action="export-json">${SVG.file}<span>Export backup (JSON)<span class="menu-item-sub">Fields only — keep it somewhere safe</span></span></button>
+        ${!window.CARDVAULT_NATIVE ? `<a class="menu-item" href="https://github.com/saidurhridoy/CardVault/releases/latest" target="_blank" rel="noopener">${SVG.phone}<span>Get the Android app<span class="menu-item-sub">Standalone APK — works offline, Android 7+</span></span></a>` : ''}
         ${isCloud ? `
           <button class="menu-item" data-action="change-password">${SVG.lock}<span>Change password</span></button>
           <button class="menu-item" id="importDemoBtn" hidden>${SVG.upload}<span>Import demo cards<span class="menu-item-sub" id="importDemoSub"></span></span></button>` : ''}
@@ -1421,6 +1958,21 @@ function onGlobalClick(e) {
       break;
     }
     case 'settings': openSettings(); break;
+    case 'teams': openTeams(); break;
+    case 'team-open': openTeamView(id); break;
+    case 'team-exit': exitTeamView(); break;
+    case 'team-manage': toggleManage(id); break;
+    case 'team-create': createTeamFromSheet(); break;
+    case 'team-invite': inviteFromSheet(id); break;
+    case 'team-accept': acceptInviteFlow(id); break;
+    case 'team-decline': declineInviteFlow(id); break;
+    case 'team-remove-member': removeMemberFlow(id, t.dataset.user); break;
+    case 'team-leave': leaveTeamFlow(id); break;
+    case 'team-delete': deleteTeamFlow(id); break;
+    case 'team-analytics': openTeamAnalytics(id); break;
+    case 'share-to-team': openShareChooser(id); break;
+    case 'do-share': doShare(id, t.dataset.org); break;
+    case 'unshare-card': doUnshare(id); break;
     case 'close-modal': requestCloseTop(); break;
     case 'zoom-image': if (t.dataset.src) openZoom(t.dataset.src); break;
     case 'vcard': saveVCardFile(id); break;
@@ -1456,3 +2008,4 @@ document.addEventListener('keydown', (e) => {
 });
 
 init();
+

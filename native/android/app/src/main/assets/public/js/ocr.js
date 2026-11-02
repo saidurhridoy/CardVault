@@ -14,7 +14,7 @@
      OCR-mangled emails (lost dots / commas), "&" company continuations
    ========================================================================== */
 
-import { preprocessForOcr } from './ocr-pre.js';
+import { preprocessForOcr, cloneImage, unsharpMask, otsuBinarize } from './ocr-pre.js';
 
 /* ---------------------------------------------------------------------------
    OCR engine (browser only)
@@ -22,21 +22,23 @@ import { preprocessForOcr } from './ocr-pre.js';
 
 let _worker = null;
 let _workerLangs = null;
+let _onProgress = null;
 
 async function getWorker(langs, onProgress) {
   const T = window.Tesseract;
+  _onProgress = onProgress;
   if (_worker && _workerLangs === langs) return _worker;
   if (_worker) { try { await _worker.terminate(); } catch (e) { /* ignore */ } _worker = null; _workerLangs = null; }
   try {
     _worker = await T.createWorker(langs, 1, {
-      logger: (m) => { if (onProgress) onProgress(m); }
+      logger: (m) => { if (_onProgress) _onProgress(m); }
     });
     _workerLangs = langs;
   } catch (e) {
     if (langs !== 'eng') {
       // extra language data unavailable (offline / CDN hiccup) — degrade to eng
       _worker = await T.createWorker('eng', 1, {
-        logger: (m) => { if (onProgress) onProgress(m); }
+        logger: (m) => { if (_onProgress) _onProgress(m); }
       });
       _workerLangs = 'eng';
     } else {
@@ -51,8 +53,39 @@ async function recognizeWithPsm(worker, image, psm) {
     tessedit_pageseg_mode: String(psm),
     preserve_interword_spaces: '1'
   });
-  const res = await worker.recognize(image);
-  return (res && res.data && res.data.text) || '';
+  const res = await worker.recognize(image, {}, { text: true, hocr: true, blocks: true });
+  return (res && res.data) || { text: '' };
+}
+
+const CONTACT_KEYS = ['name', 'designation', 'company', 'phone', 'email', 'website', 'address'];
+export function countContactFields(fields) {
+  return CONTACT_KEYS.filter(key => String(fields?.[key] || '').trim()).length;
+}
+
+// A bilingual model can turn Latin letters/logo noise into Bengali. Field
+// count alone is not evidence: require multiple confident Bengali words.
+export function hasReliableBengali(results) {
+  const words = [];
+  for (const data of results) {
+    if (Array.isArray(data.words)) words.push(...data.words);
+    else if (Array.isArray(data.blocks)) {
+      for (const block of data.blocks)
+        for (const paragraph of block.paragraphs || [])
+          for (const line of paragraph.lines || []) words.push(...(line.words || []));
+    } else if (data.hocr && typeof DOMParser !== 'undefined') {
+      const doc = new DOMParser().parseFromString(data.hocr, 'text/html');
+      for (const word of doc.querySelectorAll('.ocrx_word')) {
+        const confidence = (word.getAttribute('title') || '').match(/x_wconf\s+(\d+)/);
+        words.push({ text: word.textContent, confidence: confidence ? +confidence[1] : 0 });
+      }
+    }
+  }
+  const reliable = new Set(words.filter(word => Number(word.confidence) >= 75 &&
+    !/[A-Za-z]/.test(word.text) &&
+    (String(word.text).match(/[\u0985-\u09B9\u09CE\u09DC-\u09DF]/g) || []).length >= 2
+  ).map(word => word.text.trim()));
+  const letters = [...reliable].join('').match(/[\u0985-\u09B9\u09CE\u09DC-\u09DF]/g) || [];
+  return reliable.size >= 2 && letters.length >= 6;
 }
 
 /** Load a data URL / <img> / <canvas> into a canvas of a sane size. */
@@ -98,39 +131,99 @@ export async function recognizeCard(image, onProgress, opts) {
   if (typeof window === 'undefined' || !window.Tesseract) {
     throw new Error('OCR engine not loaded — you may be offline. Enter the details manually.');
   }
-  const langs = (opts && opts.langs) || 'eng';
+  const langs = (opts && opts.langs) || 'auto';
   const canvas = await toCanvas(image);
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   const src = ctx.getImageData(0, 0, canvas.width, canvas.height);
 
-  // preprocess: auto-crop the card, resize into the sweet spot, stretch contrast
-  let proc = src;
-  try { proc = preprocessForOcr(src); } catch (e) { /* keep raw */ }
-  const procCanvas = document.createElement('canvas');
-  procCanvas.width = proc.width;
-  procCanvas.height = proc.height;
-  procCanvas.getContext('2d').putImageData(
-    new ImageData(new Uint8ClampedArray(proc.data.buffer ? proc.data.buffer : proc.data), proc.width, proc.height),
-    0, 0
-  );
-
+  // Preprocess once (auto-crop + resize + contrast stretch), then build a
+  // variant per OCR pass — lab-validated best-of-both (A/B'd against clean,
+  // blurred, noisy, shadowed and tilted captures):
+  //   sparse pass (PSM 11): unsharp-masked  → rescues small/soft text
+  //   block  pass (PSM 6) : Otsu-binarized  → rescues blurred/noisy text
+  // parseCardTextDual merges per field, so each pass contributes its wins.
+  let base = src, sparseImg = src, blockImg = src, plainImg = src;
   try {
-    const worker = await getWorker(langs, onProgress);
-    const PSM = (window.Tesseract && window.Tesseract.PSM) || {};
-    // Pass 1 — sparse text: best for isolated labels, emails, numbers
-    const sparseText = await recognizeWithPsm(worker, procCanvas, PSM.SPARSE_TEXT || '11');
-    // Pass 2 — single block: best for reading order (multi-line addresses)
-    const blockText = await recognizeWithPsm(worker, procCanvas, PSM.SINGLE_BLOCK || '6');
-    const fields = parseCardTextDual(sparseText, blockText);
-    return { text: (sparseText + '\n' + blockText).trim(), fields };
-  } catch (e) {
-    // fall back to the one-shot API (still on the preprocessed image)
-    const res = await window.Tesseract.recognize(procCanvas, langs, {
-      logger: (m) => { if (onProgress) onProgress(m); }
-    });
-    const text = (res && res.data && res.data.text) || '';
-    return { text, fields: parseCardText(text) };
+    base = preprocessForOcr(src);
+    sparseImg = unsharpMask(base, 0.5);
+    plainImg = cloneImage(base);
+    blockImg = otsuBinarize(cloneImage(base));
+  } catch (e) { /* keep raw */ }
+
+  const imgToCanvas = (img) => {
+    const cv = document.createElement('canvas');
+    cv.width = img.width;
+    cv.height = img.height;
+    cv.getContext('2d').putImageData(
+      new ImageData(new Uint8ClampedArray(img.data.buffer ? img.data.buffer : img.data), img.width, img.height),
+      0, 0
+    );
+    return cv;
+  };
+
+  const runPasses = async (language) => {
+    const attempt = async () => {
+      let results;
+      try {
+        const worker = await getWorker(language, onProgress);
+        const PSM = window.Tesseract.PSM || {};
+        // Lab finding: Otsu binarization hurts Bengali conjuncts (56.1→52.7
+        // confidence) — whenever Bengali is in the language set, run the block
+        // pass on the grayscale image instead.
+        const hasBen = /(^|\+)ben(\+|$)/.test(language);
+        const sparse = await recognizeWithPsm(worker, imgToCanvas(sparseImg), PSM.SPARSE_TEXT || '11');
+        const block = await recognizeWithPsm(worker, imgToCanvas(hasBen ? plainImg : blockImg), PSM.SINGLE_BLOCK || '6');
+        results = [sparse, block];
+      } catch (error) {
+        // Dispose a failed worker so the next scan cannot reuse its bad state.
+        if (_worker) { try { await _worker.terminate(); } catch {} }
+        _worker = null; _workerLangs = null;
+        const res = await window.Tesseract.recognize(imgToCanvas(base), language, {
+          logger: m => { if (onProgress) onProgress(m); }
+        });
+        results = [res?.data || { text: '' }];
+      }
+      const texts = results.map(data => data.text || '');
+      return {
+        text: texts.join('\n').trim(),
+        fields: texts.length === 2 ? parseCardTextDual(...texts) : parseCardText(texts[0]),
+        results,
+      };
+    };
+    let out = await attempt();
+    if (!out.text) {
+      // A first scan can complete with EMPTY text when the engine/language
+      // data download was interrupted mid-flight (seen on iOS first use) —
+      // not an error Tesseract reports. Dispose the worker and retry once
+      // with fresh state before giving up.
+      if (_worker) { try { await _worker.terminate(); } catch {} }
+      _worker = null; _workerLangs = null;
+      out = await attempt();
+    }
+    return out;
+  };
+
+  // Auto always starts with English; neither the previous card nor UI language
+  // determines this card's script. Explicit English never loads Bengali.
+  // 'ben' really runs the Bengali model (lab: ben-only captures 100% of the
+  // বাংলা text vs 64% with the bilingual model — right for pure Bengali cards).
+  if (langs !== 'auto') return runPasses(langs);
+  const english = await runPasses('eng');
+  const count = countContactFields(english.fields);
+  const lowConfidence = english.results.some(data =>
+    Number.isFinite(data.confidence) && data.confidence < 65);
+  if (!english.fields.name || count < 3 || lowConfidence) {
+    try {
+      if (onProgress) onProgress({ status: 'Checking for Bengali text…', progress: 0 });
+      const bilingual = await runPasses('eng+ben');
+      if (hasReliableBengali(bilingual.results) &&
+          countContactFields(bilingual.fields) >= count) return bilingual;
+    } catch (error) {
+      // Optional Bengali data may be unavailable offline. Keep the English
+      // result (possibly empty) and let the editor accurately report that.
+    }
   }
+  return english;
 }
 
 /** Backwards-compatible one-shot helper: returns raw recognized text only. */
@@ -418,7 +511,8 @@ export function parseCardText(rawText) {
   });
 
   // Pass 3: name / designation / company from the remaining lines
-  const restIdx = lines.map((_, i) => i).filter((i) => !used.has(i));
+  const restIdx = lines.map((_, i) => i).filter((i) =>
+    !used.has(i) && !EMAIL_RE.test(lines[i]) && !URL_RE.test(lines[i]));
   let nameIdx = -1, bestScore = 0;
   restIdx.forEach((i) => {
     const s = nameScore(lines[i]);

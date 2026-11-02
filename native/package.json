@@ -1,6 +1,6 @@
 {
   "name": "cardvault-native",
-  "version": "1.4.0",
+  "version": "1.5.5",
   "private": true,
   "description": "CardVault native Android shell (Capacitor 7)",
   "scripts": {
