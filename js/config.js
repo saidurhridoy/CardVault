@@ -10,11 +10,11 @@
    NEVER put the service_role key here.
    ========================================================================== */
 
-export const SUPABASE_URL = 'https://parxbunzpvtmynzelvoc.supabase.co';
-export const SUPABASE_ANON_KEY = 'sb_publishable_IdAbFCTer57ZR6Gfeyibxg_SOU62eoj';
+export const SUPABASE_URL = 'https://somfbdvsjfrynobuzphf.supabase.co';
+export const SUPABASE_ANON_KEY = 'sb_publishable_s32Ay3RRXCRT1QILZEiLlQ_eu33Ywgj';
 
 export const APP_NAME = 'CardVault';
-export const APP_VERSION = '1.5.5';
+export const APP_VERSION = '1.5.6';
 
 /* Social sign-in buttons shown on the login screen.
    Each works once the matching provider is enabled in your Supabase
